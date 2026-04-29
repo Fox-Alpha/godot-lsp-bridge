@@ -48,6 +48,33 @@ public static class Bridge
     private static bool _isWarmingUp;
     private static bool _shouldRun = true;
 
+    // Track which file URIs Godot already knows about
+    private static readonly HashSet<string> _openedUris = [];
+
+    // textDocument methods that require the file to be open first
+    private static readonly HashSet<string> _requiresOpenMethods =
+    [
+        "textDocument/hover",
+        "textDocument/definition",
+        "textDocument/declaration",
+        "textDocument/typeDefinition",
+        "textDocument/implementation",
+        "textDocument/references",
+        "textDocument/documentSymbol",
+        "textDocument/completion",
+        "textDocument/signatureHelp",
+        "textDocument/codeAction",
+        "textDocument/codeLens",
+        "textDocument/documentHighlight",
+        "textDocument/documentLink",
+        "textDocument/formatting",
+        "textDocument/rangeFormatting",
+        "textDocument/rename",
+        "textDocument/prepareRename",
+        "textDocument/foldingRange",
+        "textDocument/selectionRange",
+    ];
+
     private static readonly SemaphoreSlim _stdoutLock = new(1, 1);
 
     public static async Task RunAsync(string[] _)
@@ -137,22 +164,108 @@ public static class Bridge
         string normalized = NormalizeAndTrackMessage(content);
         byte[] framed = FrameMessage(normalized);
 
+        // Inject textDocument/didOpen before the first request for each file
+        byte[]? didOpenFrame = TryBuildDidOpen(normalized);
+
         if (_connected && _tcpStream != null && !_isWarmingUp)
         {
             try
             {
+                if (didOpenFrame != null)
+                {
+                    Log("Injecting textDocument/didOpen");
+                    _tcpStream.Write(didOpenFrame);
+                }
                 _tcpStream.Write(framed);
             }
             catch (Exception ex)
             {
                 Log($"TCP write error: {ex.Message}");
+                if (didOpenFrame != null) BufferPending(didOpenFrame);
                 BufferPending(framed);
             }
         }
         else
         {
+            if (didOpenFrame != null) BufferPending(didOpenFrame);
             BufferPending(framed);
         }
+    }
+
+    /// <summary>
+    /// If the message is a textDocument request that requires the file to be open,
+    /// and Godot hasn't seen a didOpen for this URI yet, build and return the
+    /// didOpen frame. Returns null if injection is not needed.
+    /// </summary>
+    private static byte[]? TryBuildDidOpen(string content)
+    {
+        try
+        {
+            var node = JsonNode.Parse(content);
+            if (node is not JsonObject obj) return null;
+
+            string? method = obj["method"]?.GetValue<string>();
+            if (method == null || !_requiresOpenMethods.Contains(method)) return null;
+
+            string? uri = obj["params"]?["textDocument"]?["uri"]?.GetValue<string>();
+            if (uri == null || _openedUris.Contains(uri)) return null;
+
+            string? filePath = FileUriToPath(uri);
+            if (filePath == null || !File.Exists(filePath)) return null;
+
+            string fileText = File.ReadAllText(filePath, Encoding.UTF8);
+            string languageId = Path.GetExtension(filePath).ToLowerInvariant() switch
+            {
+                ".gd" => "gdscript",
+                ".tscn" => "godot-scene",
+                ".tres" => "godot-resource",
+                _ => "gdscript"
+            };
+
+            var didOpen = new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["method"] = "textDocument/didOpen",
+                ["params"] = new JsonObject
+                {
+                    ["textDocument"] = new JsonObject
+                    {
+                        ["uri"] = uri,
+                        ["languageId"] = languageId,
+                        ["version"] = 1,
+                        ["text"] = fileText
+                    }
+                }
+            };
+
+            _openedUris.Add(uri);
+            Log($"Auto-opening: {uri}");
+            return FrameMessage(didOpen.ToJsonString());
+        }
+        catch (Exception ex)
+        {
+            Log($"TryBuildDidOpen error: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Converts a file:// URI to a local file system path.
+    /// </summary>
+    private static string? FileUriToPath(string uri)
+    {
+        if (!uri.StartsWith("file://")) return null;
+        string path = uri[7..]; // strip "file://"
+
+        if (OperatingSystem.IsWindows())
+        {
+            // file:///C:/path → C:\path
+            if (path.StartsWith('/')) path = path[1..];
+            return path.Replace('/', '\\');
+        }
+
+        // file:///home/user/... → /home/user/...
+        return path;
     }
 
     private static string NormalizeAndTrackMessage(string content)
@@ -378,6 +491,7 @@ public static class Bridge
         _isReconnecting = true;
         _waitingForInitialize = false;
         _bufferedNotifications.Clear();
+        _openedUris.Clear(); // Godot doesn't know any files after reconnect
 
         Console.Error.WriteLine($"Connection lost. Reconnecting in {ReconnectDelayMs / 1000}s...");
 
