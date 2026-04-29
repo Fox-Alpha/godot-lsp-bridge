@@ -614,6 +614,7 @@ public static class Bridge
         Log($"Shutdown: {reason}");
         _tcpStream?.Dispose();
         _tcp?.Dispose();
+        Environment.Exit(0);
     }
 
     private static void Log(string msg)
