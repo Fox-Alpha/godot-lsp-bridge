@@ -12,7 +12,6 @@
     <PublishAot>true</PublishAot>
     <SelfContained>true</SelfContained>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <TrimmerRootDescriptor />
   </PropertyGroup>
 
 </Project>
