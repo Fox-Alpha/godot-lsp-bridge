@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Fixed
+- Bridge wartet jetzt auf Godots `textDocument/publishDiagnostics`-Notification,
+  bevor eine nach `didOpen` injizierte Folgeanfrage (`documentSymbol`, `hover`,
+  `definition`, …) an Godot weitergeleitet wird — verhindert leere Ergebnisse
+  durch eine Race-Condition mit Godots Analyse (Timeout-Fallback: 5s).
+- Bridge sendet vor jedem `didOpen` zusätzlich ein `textDocument/didClose`, um
+  einen sauberen Zustand zu garantieren. Godot hält den "geöffnet"-Status von
+  Dateien serverseitig über TCP-Reconnects hinweg; ein neu gestarteter
+  Bridge-Prozess kannte diesen Zustand bisher nicht und löste
+  `ERROR: LSP: Client is opening already opened file` sowie dauerhaft leere
+  Analyse-Ergebnisse aus.
+
+### Docs
+- `docs/configuration.md`: Hinweis ergänzt, dass `env`-Werte in `lsp.json`
+  JSON-Strings sein müssen (keine Integer/Booleans) — betrifft u. a.
+  `GODOT_LSP_PORT`.
+- `docs/configuration.md`: Beide `lsp.json`-Ablageorte (Projekt- vs.
+  User-Konfiguration), die `/lsp` Slash-Commands sowie allgemeine
+  Integrationshinweise für andere LSP-fähige AI-Tools dokumentiert.
+
 ---
 
 ## [1.1.0] - 2026-05-01
