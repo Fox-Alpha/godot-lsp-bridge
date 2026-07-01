@@ -183,6 +183,18 @@ public static class Bridge
             {
                 if (didOpen != null)
                 {
+                    // Godot is a long-running server and remembers which URIs are
+                    // "open" across bridge process restarts (the bridge doesn't send
+                    // didClose on exit). A fresh bridge process starts with an empty
+                    // _openedUris set and would otherwise send a didOpen for a file
+                    // Godot already considers open, which Godot rejects with
+                    // "Client is opening already opened file" and appears to leave
+                    // the document's analysis state stale/empty. Sending didClose
+                    // first guarantees a clean slate regardless of Godot's prior state.
+                    byte[] preClose = FrameMessage(BuildDidClose(didOpen.Value.Uri));
+                    Log("Sending textDocument/didClose to reset any stale state before reopening");
+                    _tcpStream.Write(preClose);
+
                     Log("Injecting textDocument/didOpen");
                     var readySignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                     _analysisReady[didOpen.Value.Uri] = readySignal;
@@ -212,6 +224,20 @@ public static class Bridge
             if (didOpen != null) BufferPending(didOpen.Value.Frame);
             BufferPending(framed);
         }
+    }
+
+    private static string BuildDidClose(string uri)
+    {
+        var didClose = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["method"] = "textDocument/didClose",
+            ["params"] = new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = uri }
+            }
+        };
+        return didClose.ToJsonString();
     }
 
     /// <summary>
