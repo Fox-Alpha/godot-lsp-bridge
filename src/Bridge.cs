@@ -15,6 +15,12 @@ public static class Bridge
     private const int ReconnectDelayMs = 5000;
     private const int WarmupDelayMs = 1000;
     private const int ConnectionTimeoutMs = 2000;
+    // Godot needs a moment to parse/analyze a freshly opened script before it can
+    // answer documentSymbol/hover/definition accurately. We wait for Godot's own
+    // "textDocument/publishDiagnostics" notification for the opened URI — that is
+    // Godot's signal that parsing/analysis has completed — before forwarding the
+    // follow-up request. Falls back to a timeout if the notification never arrives.
+    private const int AnalysisTimeoutMs = 5000;
     private const int MaxInitialRetries = 5;
     private const int MaxBufferBytes = 10 * 1024 * 1024; // 10 MB
 
@@ -50,6 +56,10 @@ public static class Bridge
 
     // Track which file URIs Godot already knows about
     private static readonly HashSet<string> _openedUris = [];
+
+    // Completed once Godot sends textDocument/publishDiagnostics for a given URI,
+    // signalling that it has finished parsing/analyzing the document.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource> _analysisReady = new();
 
     // textDocument methods that require the file to be open first
     private static readonly HashSet<string> _requiresOpenMethods =
@@ -117,7 +127,7 @@ public static class Bridge
                     continue;
                 }
 
-                ProcessBuffer(buffer);
+                await ProcessBuffer(buffer);
             }
         }
         catch (Exception ex)
@@ -128,7 +138,7 @@ public static class Bridge
         Shutdown("stdin-closed");
     }
 
-    private static void ProcessBuffer(List<byte> buffer)
+    private static async Task ProcessBuffer(List<byte> buffer)
     {
         while (true)
         {
@@ -151,7 +161,7 @@ public static class Bridge
             string content = Encoding.UTF8.GetString(buffer.ToArray(), bodyStart, contentLength);
             buffer.RemoveRange(0, bodyEnd);
 
-            DispatchToGodot(content);
+            await DispatchToGodot(content);
         }
     }
 
@@ -159,45 +169,57 @@ public static class Bridge
     // Send to Godot
     // -------------------------------------------------------------------------
 
-    private static void DispatchToGodot(string content)
+    private static async Task DispatchToGodot(string content)
     {
         string normalized = NormalizeAndTrackMessage(content);
         byte[] framed = FrameMessage(normalized);
 
         // Inject textDocument/didOpen before the first request for each file
-        byte[]? didOpenFrame = TryBuildDidOpen(normalized);
+        (byte[] Frame, string Uri)? didOpen = TryBuildDidOpen(normalized);
 
         if (_connected && _tcpStream != null && !_isWarmingUp)
         {
             try
             {
-                if (didOpenFrame != null)
+                if (didOpen != null)
                 {
                     Log("Injecting textDocument/didOpen");
-                    _tcpStream.Write(didOpenFrame);
+                    var readySignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _analysisReady[didOpen.Value.Uri] = readySignal;
+
+                    _tcpStream.Write(didOpen.Value.Frame);
+
+                    Log($"Waiting up to {AnalysisTimeoutMs}ms for Godot to publish diagnostics for the opened document...");
+                    var completed = await Task.WhenAny(readySignal.Task, Task.Delay(AnalysisTimeoutMs));
+                    if (completed != readySignal.Task)
+                        Log("Timed out waiting for publishDiagnostics; forwarding request anyway");
+                    else
+                        Log("Godot finished analyzing the opened document");
+
+                    _analysisReady.TryRemove(didOpen.Value.Uri, out _);
                 }
                 _tcpStream.Write(framed);
             }
             catch (Exception ex)
             {
                 Log($"TCP write error: {ex.Message}");
-                if (didOpenFrame != null) BufferPending(didOpenFrame);
+                if (didOpen != null) BufferPending(didOpen.Value.Frame);
                 BufferPending(framed);
             }
         }
         else
         {
-            if (didOpenFrame != null) BufferPending(didOpenFrame);
+            if (didOpen != null) BufferPending(didOpen.Value.Frame);
             BufferPending(framed);
         }
     }
 
     /// <summary>
     /// If the message is a textDocument request that requires the file to be open,
-    /// and Godot hasn't seen a didOpen for this URI yet, build and return the
-    /// didOpen frame. Returns null if injection is not needed.
+    /// and Godot hasn't seen a didOpen for this URI yet, build the didOpen frame.
+    /// Returns null if injection is not needed.
     /// </summary>
-    private static byte[]? TryBuildDidOpen(string content)
+    private static (byte[] Frame, string Uri)? TryBuildDidOpen(string content)
     {
         try
         {
@@ -240,7 +262,7 @@ public static class Bridge
 
             _openedUris.Add(uri);
             Log($"Auto-opening: {uri}");
-            return FrameMessage(didOpen.ToJsonString());
+            return (FrameMessage(didOpen.ToJsonString()), uri);
         }
         catch (Exception ex)
         {
@@ -365,29 +387,41 @@ public static class Bridge
         try
         {
             var node = JsonNode.Parse(content);
-            if (node is JsonObject obj && _waitingForInitialize)
+            if (node is JsonObject obj)
             {
-                string? idJson = obj["id"]?.ToJsonString();
-                bool isInitResponse = idJson == _initializeRequestId && obj["result"] != null;
-
-                if (isInitResponse)
+                // Signal completion for anyone awaiting analysis of this document,
+                // regardless of the initialize-buffering state below.
+                if (obj["method"]?.GetValue<string>() == "textDocument/publishDiagnostics")
                 {
-                    WriteToStdout(content);
-                    _waitingForInitialize = false;
-                    _wasInitialized = true;
-
-                    foreach (var (notifContent, _) in _bufferedNotifications)
-                        WriteToStdout(notifContent);
-                    _bufferedNotifications.Clear();
-                    return;
+                    string? diagUri = obj["params"]?["uri"]?.GetValue<string>();
+                    if (diagUri != null && _analysisReady.TryGetValue(diagUri, out var readySignal))
+                        readySignal.TrySetResult();
                 }
 
-                // Notification (has method, no id) → buffer until after initialize response
-                if (obj["method"] != null && obj["id"] == null)
+                if (_waitingForInitialize)
                 {
-                    Log($"Buffering notification: {obj["method"]}");
-                    _bufferedNotifications.Add((content, Encoding.UTF8.GetByteCount(content)));
-                    return;
+                    string? idJson = obj["id"]?.ToJsonString();
+                    bool isInitResponse = idJson == _initializeRequestId && obj["result"] != null;
+
+                    if (isInitResponse)
+                    {
+                        WriteToStdout(content);
+                        _waitingForInitialize = false;
+                        _wasInitialized = true;
+
+                        foreach (var (notifContent, _) in _bufferedNotifications)
+                            WriteToStdout(notifContent);
+                        _bufferedNotifications.Clear();
+                        return;
+                    }
+
+                    // Notification (has method, no id) → buffer until after initialize response
+                    if (obj["method"] != null && obj["id"] == null)
+                    {
+                        Log($"Buffering notification: {obj["method"]}");
+                        _bufferedNotifications.Add((content, Encoding.UTF8.GetByteCount(content)));
+                        return;
+                    }
                 }
             }
         }
@@ -492,6 +526,8 @@ public static class Bridge
         _waitingForInitialize = false;
         _bufferedNotifications.Clear();
         _openedUris.Clear(); // Godot doesn't know any files after reconnect
+        foreach (var kv in _analysisReady) kv.Value.TrySetCanceled();
+        _analysisReady.Clear();
 
         Console.Error.WriteLine($"Connection lost. Reconnecting in {ReconnectDelayMs / 1000}s...");
 
